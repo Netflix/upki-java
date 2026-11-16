@@ -203,7 +203,7 @@ class CertificateInputsTest {
     }
 
     @Test
-    void rejectsMalformedSctFramingAndUnsupportedVersions() {
+    void rejectsMalformedSctFraming() {
         byte[] sct = sct(0, 150, new byte[0],
                 new byte[] {1, 2});
         for (int length = 0; length < sct.length; length++) {
@@ -215,9 +215,6 @@ class CertificateInputsTest {
                 () -> extension(join(list(sct), new byte[] {0})));
         assertThrows(CertificateException.class,
                 () -> extension(list(join(sct, new byte[] {0}))));
-        byte[] version = sct.clone();
-        version[0] = 1;
-        assertThrows(CertificateException.class, () -> extension(list(version)));
         byte[] badExtensions = sct.clone();
         ByteBuffer.wrap(badExtensions).putShort(41, (short) -1);
         assertThrows(CertificateException.class, () -> extension(list(badExtensions)));
@@ -227,6 +224,59 @@ class CertificateInputsTest {
         byte[] wrongTag = leaf.extension.clone();
         wrongTag[0] = 48;
         assertThrows(CertificateException.class, () -> read(leaf.tbs, issuer.tbs, wrongTag));
+    }
+
+    @Test
+    void skipsEveryUnsupportedSctVersionWithoutInterpretingItsPayload() throws Exception {
+        for (int version = 1; version <= 255; version++) {
+            assertTrue(extension(list(new byte[] {(byte) version})).timestamps().isEmpty());
+            assertTrue(extension(list(new byte[] {(byte) version, 0, (byte) 255, 0}))
+                    .timestamps().isEmpty());
+        }
+    }
+
+    @Test
+    void preservesSupportedSctsBeforeBetweenAndAfterUnsupportedVersions() throws Exception {
+        byte[] first = sct(7, 150, new byte[0], new byte[] {1});
+        byte[] second = sct(8, Long.MIN_VALUE, new byte[] {2}, new byte[] {3});
+        RevocationInput input = extension(list(
+                new byte[] {1}, first, new byte[] {(byte) 255, 0, (byte) 255}, second,
+                new byte[] {2}));
+        assertEquals(2, input.timestamps().size());
+        assertArrayEquals(CacheCheckerTest.id(7), input.timestamps().get(0).logId());
+        assertEquals(150, input.timestamps().get(0).timestamp());
+        assertArrayEquals(CacheCheckerTest.id(8), input.timestamps().get(1).logId());
+        assertEquals(Long.MIN_VALUE, input.timestamps().get(1).timestamp());
+    }
+
+    @Test
+    void unsupportedVersionsDoNotHideMalformedEntriesOrListFraming() {
+        byte[] unsupported = {1};
+        byte[] malformed = {0};
+        assertThrows(CertificateException.class, () -> extension(list(unsupported, malformed)));
+        assertThrows(CertificateException.class, () -> extension(list(malformed, unsupported)));
+        assertThrows(CertificateException.class, () -> extension(list(unsupported, new byte[0])));
+        byte[] badLength = list(unsupported);
+        ByteBuffer.wrap(badLength).putShort(2, (short) 2);
+        assertThrows(CertificateException.class, () -> extension(badLength));
+        byte[] truncatedLength = join(list(unsupported), new byte[] {0});
+        ByteBuffer.wrap(truncatedLength).putShort(0, (short) (truncatedLength.length - 2));
+        assertThrows(CertificateException.class, () -> extension(truncatedLength));
+    }
+
+    @Test
+    void onlyUnsupportedVersionsUseTheMissingSctsOutcomeBeforeCacheAccess() throws Exception {
+        CertificateFixture unknown = new CertificateFixture(
+                new byte[] {2}, true, true, list(new byte[] {1}, new byte[] {(byte) 255}),
+                issuer.keys, "CN=unsupported SCT versions", leaf.keys);
+        RevocationInput input = CertificateInputs.read(unknown.certificate, issuer.certificate);
+        assertTrue(input.timestamps().isEmpty());
+        Files.write(directory.resolve("index.bin"), new byte[] {0});
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory));
+        Result result = checker.check(input);
+        assertEquals(Outcome.NO_SCTS, result.outcome());
+        assertTrue(result.directory().isEmpty());
+        assertTrue(result.failures().isEmpty());
     }
 
     @Test

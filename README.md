@@ -79,7 +79,7 @@ Every property has the prefix `com.netflix.security.upki.`:
 | `cacheDirectory` | Automatic discovery | Directory containing `index.bin` and its filters |
 | `missingIndex` | `WARN` | No cache index is available |
 | `cacheFailure` | `FAIL_OPEN` | Cache data is unreadable, corrupt, or inconsistent |
-| `missingScts` | `IGNORE` | The certificate has no embedded SCTs |
+| `missingScts` | `IGNORE` | The certificate has no embedded SCTs of a supported version |
 | `coverage` | `IGNORE` | Revocation data does not cover the certificate |
 | `unsupportedVerification` | `WARN` | The delegate's authenticated issuer cannot be recovered reliably |
 
@@ -94,6 +94,8 @@ The three-way settings accept `IGNORE`, `WARN`, or `FAIL`: allow the condition, 
 Confirmed revocation always rejects while checking is enabled. Fail-open never overrides a failure from ordinary certificate or hostname verification. Disabling UPKI checks does not disable that normal verification either.
 
 Installation does not probe the cache. A required-index policy takes effect when verification reaches a cache lookup, not at application startup.
+
+Unsupported SCT versions are skipped without discarding supported SCTs in the same list. If none are supported, `missingScts` applies before cache access. Malformed SCT framing remains a certificate-input error, not a cache failure.
 
 ## Diagnostics and direct checks
 

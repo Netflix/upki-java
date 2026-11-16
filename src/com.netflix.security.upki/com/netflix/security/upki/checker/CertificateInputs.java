@@ -127,7 +127,8 @@ public final class CertificateInputs {
             ByteBuffer sct = take(list, u16(list));
             require(sct, 1);
             if (sct.get() != 0) {
-                throw invalid("unsupported SCT version");
+                // The length prefix bounds this entry; unsupported versions remain opaque.
+                continue;
             }
             byte[] logId = bytes(take(sct, 32));
             require(sct, 8);
