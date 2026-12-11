@@ -1,5 +1,4 @@
 /*
- * Copyr *
  * Published lookup vectors are adapted from cpu/go-upki/crlite/crlite_test.go.
  * Copyright 2026 The Go Authors.
  * BSD-3-Clause; see the accompanying go-upki-LICENSE.
@@ -327,11 +326,12 @@ class CertificateInputsTest {
                     decode(name.equals("good") ? "LsOdqDFw3goo/G8jjeEPxe+JSJ7aFp1RF5Ih4/2ZvFY=" : "OdSlmQD9NWJh4EbcOHBxkhygPwNSwA9Q91eounfbcoE="),
                     input.issuerSpkiHash());
             Status status = Status.NOT_COVERED;
-            Clubcard card = ClubcardReader.read(Paths.get(filter));
-            for (Timestamp timestamp : input.timestamps()) {
-                status = card.check(input.key(), timestamp.logId(), timestamp.timestamp());
-                if (status != Status.NOT_COVERED) {
-                    break;
+            try (ClubcardReader.Query query = ClubcardReader.open(Paths.get(filter), input.key())) {
+                for (Timestamp timestamp : input.timestamps()) {
+                    status = query.check(timestamp.logId(), timestamp.timestamp());
+                    if (status != Status.NOT_COVERED) {
+                        break;
+                    }
                 }
             }
             assertEquals(name.equals("good") ? Status.NOT_REVOKED : Status.REVOKED, status);

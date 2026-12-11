@@ -52,7 +52,10 @@ final class ServerTrustManager {
     private static void server(X509Certificate[] chain, ServerCertificateCheck check, Verification verification) throws CertificateException {
         InvocationGuard guard = InvocationGuard.enter();
         try {
-            AuthenticatedPaths.verify(chain, check, verification);
+            AuthenticatedPaths.Result evidence = AuthenticatedPaths.verify(chain, check, verification);
+            if (evidence != null) {
+                SessionChecks.authenticated(check, chain[0], evidence);
+            }
         } finally {
             guard.close();
         }

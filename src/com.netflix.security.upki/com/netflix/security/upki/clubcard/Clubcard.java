@@ -1,5 +1,4 @@
 /*
- * Copyr *
  * The membership query is adapted from cpu/go-upki/internal/clubcard.go.
  * Copyright 2026 The Go Authors.
  * BSD-3-Clause; see the accompanying go-upki-LICENSE.
@@ -11,7 +10,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -19,12 +17,12 @@ import java.util.Objects;
  * storage.
  */
 public final class Clubcard {
-    private final Map<ByteBuffer, Coverage> coverage;
+    private final Coverage coverage;
     private final Block[] blocks;
     private final ByteBuffer[] approximate;
     private final ByteBuffer exact;
 
-    Clubcard(Map<ByteBuffer, Coverage> coverage, Block[] blocks, ByteBuffer[] approximate,
+    Clubcard(Coverage coverage, Block[] blocks, ByteBuffer[] approximate,
              ByteBuffer exact) {
         this.coverage = coverage;
         this.blocks = blocks;
@@ -44,9 +42,9 @@ public final class Clubcard {
      * key.
      */
     public static final class Key {
-        private final byte[] issuer;
-        private final byte[] serial;
-        private final long[] coefficients;
+        final byte[] issuer;
+        final byte[] serial;
+        final long[] coefficients;
 
         public Key(byte[] issuer, byte[] serial) {
             Objects.requireNonNull(issuer, "issuer");
@@ -78,8 +76,7 @@ public final class Clubcard {
         if (logId.length != 32) {
             throw new IllegalArgumentException("A CT log identifier must contain 32 bytes");
         }
-        Coverage interval = coverage.get(ByteBuffer.wrap(logId));
-        if (interval == null || Long.compareUnsigned(timestamp, interval.min) < 0 || Long.compareUnsigned(timestamp, interval.max) > 0) {
+        if (!coverage.covers(logId, timestamp)) {
             return Status.NOT_COVERED;
         }
         int low = 0;
@@ -125,7 +122,7 @@ public final class Clubcard {
         return !block.inverted;
     }
 
-    private static boolean zeroParity(ByteBuffer column, long row, long[] coefficients) {
+    static boolean zeroParity(ByteBuffer column, long row, long[] coefficients) {
         long first = row / 64;
         int shift = (int) (row % 64);
         long product = 0;
@@ -154,12 +151,72 @@ public final class Clubcard {
     }
 
     static final class Coverage {
-        final long min;
-        final long max;
+        private final long[] records;
+        private final int[] slots;
+        private int size;
 
-        Coverage(long min, long max) {
-            this.min = min;
-            this.max = max;
+        Coverage(int count) {
+            records = new long[count * 6];
+            slots = new int[count == 0 ? 0 : Integer.highestOneBit(count * 2 - 1) << 1];
+        }
+
+        boolean add(ByteBuffer entry) {
+            long a = entry.getLong();
+            long b = entry.getLong();
+            long c = entry.getLong();
+            long d = entry.getLong();
+            long min = entry.getLong();
+            long max = entry.getLong();
+            int slot = slot(a, b, c, d);
+            if (slots[slot] != 0) {
+                return false;
+            }
+            int offset = size * 6;
+            records[offset] = a;
+            records[offset + 1] = b;
+            records[offset + 2] = c;
+            records[offset + 3] = d;
+            records[offset + 4] = min;
+            records[offset + 5] = max;
+            // Zero denotes an empty slot; record references are one-based.
+            slots[slot] = ++size;
+            return true;
+        }
+
+        boolean covers(byte[] id, long timestamp) {
+            if (slots.length == 0) {
+                return false;
+            }
+            int entry = slots[slot(word(id, 0), word(id, 8), word(id, 16), word(id, 24))] - 1;
+            return entry >= 0 && Long.compareUnsigned(timestamp, records[entry * 6 + 4]) >= 0
+                    && Long.compareUnsigned(timestamp, records[entry * 6 + 5]) <= 0;
+        }
+
+        private int slot(long a, long b, long c, long d) {
+            long hash = a ^ Long.rotateLeft(b, 17) ^ Long.rotateLeft(c, 31) ^ Long.rotateLeft(d, 47);
+            hash = (hash ^ (hash >>> 33)) * 0xff51afd7ed558ccdL;
+            hash = (hash ^ (hash >>> 33)) * 0xc4ceb9fe1a85ec53L;
+            int slot = (int) (hash ^ (hash >>> 33)) & (slots.length - 1);
+            while (slots[slot] != 0) {
+                int offset = (slots[slot] - 1) * 6;
+                if (records[offset] == a && records[offset + 1] == b
+                        && records[offset + 2] == c && records[offset + 3] == d) {
+                    break;
+                }
+                slot = (slot + 1) & (slots.length - 1);
+            }
+            return slot;
+        }
+
+        private static long word(byte[] value, int offset) {
+            return (long) value[offset] << 56
+                    | (value[offset + 1] & 255L) << 48
+                    | (value[offset + 2] & 255L) << 40
+                    | (value[offset + 3] & 255L) << 32
+                    | (value[offset + 4] & 255L) << 24
+                    | (value[offset + 5] & 255L) << 16
+                    | (value[offset + 6] & 255L) << 8
+                    | (value[offset + 7] & 255L);
         }
     }
 

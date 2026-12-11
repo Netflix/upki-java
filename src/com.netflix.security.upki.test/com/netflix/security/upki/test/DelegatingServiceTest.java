@@ -328,7 +328,8 @@ class DelegatingServiceTest {
     void spiImplementationPackagesRemainUnexportedInTheNamedModule() {
         Module module = DelegatingService.class.getModule();
         assertTrue(module.isNamed());
-        assertFalse(module.isExported("com.netflix.security.ssl", getClass().getModule()));
+        assertFalse(module.isExported("com.netflix.security.ssl"));
+        assertTrue(module.isExported("com.netflix.security.ssl", getClass().getModule()));
         assertFalse(module.isExported("com.netflix.security.provider.certpath", getClass().getModule()));
     }
 

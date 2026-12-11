@@ -24,13 +24,15 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import com.netflix.security.upki.cache.CacheDiscovery;
 import com.netflix.security.upki.cache.CacheDiscovery.Selection;
 import com.netflix.security.upki.checker.RevocationInput.Timestamp;
-import com.netflix.security.upki.clubcard.Clubcard;
+import com.netflix.security.upki.clubcard.Clubcard.Key;
 import com.netflix.security.upki.clubcard.Clubcard.Status;
 import com.netflix.security.upki.clubcard.ClubcardReader;
+import com.netflix.security.upki.clubcard.ClubcardReader.Query;
 
 /**
  * Internal per-check cache orchestration; it makes no connection acceptance
@@ -40,10 +42,10 @@ public final class CacheChecker {
     private static final int MAX_RESTARTS = 2;
 
     private final List<Path> directories;
-    private final FilterReader filters;
+    private final Supplier<FilterReader> readerFactory;
 
     public CacheChecker(List<Path> directories) {
-        this(directories, ClubcardReader::read);
+        this(directories, () -> new ClubcardReader.Workspace()::open);
     }
 
     /**
@@ -51,13 +53,21 @@ public final class CacheChecker {
      * Injected loaders must support concurrent use if checks are concurrent.
      */
     public CacheChecker(List<Path> directories, FilterReader filters) {
+        this(directories, shared(Objects.requireNonNull(filters, "filters")));
+    }
+
+    private static Supplier<FilterReader> shared(FilterReader filters) {
+        return () -> filters;
+    }
+
+    private CacheChecker(List<Path> directories, Supplier<FilterReader> readerFactory) {
         Objects.requireNonNull(directories, "directories");
         List<Path> owned = new ArrayList<Path>(directories.size());
         for (Path directory : directories) {
             owned.add(Objects.requireNonNull(directory, "directory"));
         }
         this.directories = Collections.unmodifiableList(owned);
-        this.filters = Objects.requireNonNull(filters, "filters");
+        this.readerFactory = Objects.requireNonNull(readerFactory, "readerFactory");
     }
 
     public Result check(RevocationInput input) {
@@ -66,6 +76,14 @@ public final class CacheChecker {
             return new Result(Outcome.NO_SCTS, null, new Pass(), 0);
         }
 
+        return this.<RuntimeException>checkWhenAvailable(() -> input);
+    }
+
+    /** Builds certificate inputs only after selecting and opening an index. */
+    public <E extends Exception> Result checkWhenAvailable(InputSource<E> inputs) throws E {
+        Objects.requireNonNull(inputs, "inputs");
+        RevocationInput input = null;
+        FilterReader reader = readerFactory.get();
         Path selected = null;
         int candidate = 0;
         for (int restarts = 0; ; ) {
@@ -81,25 +99,29 @@ public final class CacheChecker {
 
             Optional<Selection> opened;
             try {
-                opened = CacheDiscovery.open(Collections.singletonList(directory));
+                opened = selected == null
+                        ? CacheDiscovery.open(Collections.singletonList(directory))
+                        : Optional.of(CacheDiscovery.reopen(directory));
             } catch (IOException error) {
+                if (selected != null && error instanceof NoSuchFileException) {
+                    return new Result(Outcome.NO_DATA, selected, new Pass(), restarts);
+                }
                 Pass failed = new Pass();
                 failed.failures.add(new Failure(Operation.INDEX_OPEN, directory.resolve("index.bin"), error));
                 return new Result(Outcome.FAILED, directory, failed, restarts);
             }
             if (!opened.isPresent()) {
-                if (selected != null) {
-                    return new Result(Outcome.NO_DATA, selected, new Pass(), restarts);
-                }
                 continue;
             }
             selected = directory;
-            Pass pass = new Pass();
-            try (Selection selection = opened.get()) {
-                query(selection, input, pass);
-            } catch (IOException closeError) {
-                // query records expected read/decode failures itself; only close can throw here.
-                pass.failures.add(new Failure(Operation.INDEX_CLOSE, directory.resolve("index.bin"), closeError));
+            Pass pass = new Pass(opened.get());
+            try (Pass assessment = pass) {
+                if (input == null) {
+                    input = Objects.requireNonNull(inputs.read(), "input");
+                }
+                if (!input.timestamps().isEmpty()) {
+                    query(assessment.selection, input, pass, reader);
+                }
             }
 
             if (pass.revoked) {
@@ -112,12 +134,13 @@ public final class CacheChecker {
             }
             Outcome outcome = !pass.failures.isEmpty()
                     ? Outcome.FAILED
+                    : input.timestamps().isEmpty() ? Outcome.NO_SCTS
                     : pass.notRevoked ? Outcome.NOT_REVOKED : pass.notEnrolled ? Outcome.NOT_ENROLLED : Outcome.NOT_COVERED;
             return new Result(outcome, selected, pass, restarts);
         }
     }
 
-    private void query(Selection selection, RevocationInput input, Pass pass) {
+    private void query(Selection selection, RevocationInput input, Pass pass, FilterReader reader) {
         Set<String> filenames = new LinkedHashSet<String>();
         for (Timestamp timestamp : input.timestamps()) {
             try {
@@ -131,37 +154,37 @@ public final class CacheChecker {
         int uncovered = 0;
         for (String filename : filenames) {
             Path path = selection.directory().resolve(filename);
-            Clubcard filter;
-            try {
-                filter = Objects.requireNonNull(filters.read(path), "filter");
+            try (Query filter = Objects.requireNonNull(reader.open(path, input.key()), "filter")) {
+                Status status = Status.NOT_COVERED;
+                for (Timestamp timestamp : input.timestamps()) {
+                    status = filter.check(timestamp.logId, timestamp.timestamp);
+                    if (status != Status.NOT_COVERED) {
+                        break;
+                    }
+                }
+                switch (status) {
+                    case REVOKED:
+                        pass.revoked = true;
+                        break;
+                    case NOT_REVOKED:
+                        pass.notRevoked = true;
+                        break;
+                    case NOT_ENROLLED:
+                        pass.notEnrolled = true;
+                        break;
+                    case NOT_COVERED:
+                        uncovered++;
+                        break;
+                    default:
+                        throw new AssertionError(status);
+                }
             } catch (IOException error) {
                 pass.failures.add(new Failure(Operation.FILTER_LOAD, path, error));
                 pass.missingFilter |= error instanceof NoSuchFileException;
-                continue;
             }
-
-            Status status = Status.NOT_COVERED;
-            for (Timestamp timestamp : input.timestamps()) {
-                status = filter.check(input.key(), timestamp.logId, timestamp.timestamp);
-                if (status != Status.NOT_COVERED) {
-                    break;
-                }
-            }
-            switch (status) {
-                case REVOKED:
-                    pass.revoked = true;
-                    return;
-                case NOT_REVOKED:
-                    pass.notRevoked = true;
-                    break;
-                case NOT_ENROLLED:
-                    pass.notEnrolled = true;
-                    break;
-                case NOT_COVERED:
-                    uncovered++;
-                    break;
-                default:
-                    throw new AssertionError(status);
+            // A resource-close failure must not discard already-confirmed revocation.
+            if (pass.revoked) {
+                return;
             }
         }
         if (!filenames.isEmpty() && uncovered == filenames.size()) {
@@ -171,8 +194,13 @@ public final class CacheChecker {
     }
 
     @FunctionalInterface
+    public interface InputSource<E extends Exception> {
+        RevocationInput read() throws E;
+    }
+
+    @FunctionalInterface
     public interface FilterReader {
-        Clubcard read(Path path) throws IOException;
+        Query open(Path path, Key key) throws IOException;
     }
 
     public enum Outcome {
@@ -264,11 +292,31 @@ public final class CacheChecker {
         }
     }
 
-    private static final class Pass {
+    private static final class Pass implements AutoCloseable {
+        final Selection selection;
         final List<Failure> failures = new ArrayList<Failure>();
         boolean revoked;
         boolean notRevoked;
         boolean notEnrolled;
         boolean missingFilter;
+
+        Pass() {
+            this(null);
+        }
+
+        Pass(Selection selection) {
+            this.selection = selection;
+        }
+
+        @Override
+        public void close() {
+            if (selection != null) {
+                try {
+                    selection.close();
+                } catch (IOException failure) {
+                    failures.add(new Failure(Operation.INDEX_CLOSE, selection.directory().resolve("index.bin"), failure));
+                }
+            }
+        }
     }
 }

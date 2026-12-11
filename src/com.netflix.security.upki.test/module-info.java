@@ -15,5 +15,8 @@
 open module com.netflix.security.upki.test {
     requires com.netflix.security.upki;
     requires java.compiler;
+    requires java.management;
+    requires java.net.http;
+    requires jdk.management;
     requires org.junit.jupiter; // @6.1.3
 }

@@ -323,7 +323,8 @@ class PublicCheckerTest {
 
     @ParameterizedTest
     @EnumSource(Handling.class)
-    void noSctsDoesNotRequireAnIndex(Handling handling) throws Exception {
+    void missingSctsPolicyAppliesWithAnAvailableIndex(Handling handling) throws Exception {
+        CacheFixture.write(directory, issuerHash, false);
         RevocationChecker checker = new RevocationChecker(configured(Handling.FAIL, CacheFailure.FAIL_CLOSED)
                 .cacheDirectory(directory)
                 .missingScts(handling)
@@ -337,8 +338,23 @@ class PublicCheckerTest {
         assertFalse(checker.diagnostics().degraded());
     }
 
+    @ParameterizedTest
+    @EnumSource(Handling.class)
+    void absentIndexTakesPrecedenceOverMissingOrMalformedScts(Handling handling) throws Exception {
+        RevocationChecker checker = new RevocationChecker(configured(handling, CacheFailure.FAIL_CLOSED)
+                .cacheDirectory(directory).missingScts(Handling.FAIL).build());
+        assertEquals(Finding.NO_DATA, checker.check(noScts.certificate, issuer.certificate).finding());
+        assertEquals(Finding.NO_DATA, checker.check(malformed.certificate, issuer.certificate).finding());
+        assertEquals(2, checker.diagnostics().count(Finding.NO_DATA));
+        assertEquals(0, checker.diagnostics().count(Finding.INPUT_FAILURE));
+        assertEquals(0, checker.diagnostics().count(Finding.NO_SCTS));
+        assertEquals(handling == Handling.FAIL ? 2 : 0, checker.diagnostics().policyRejected());
+        assertEquals(CacheState.ABSENT, checker.diagnostics().cacheState());
+    }
+
     @Test
-    void malformedInputsPropagateAndAreDiagnosedWithoutCacheFailOpen() {
+    void malformedInputsPropagateAndAreDiagnosedWithoutCacheFailOpen() throws Exception {
+        CacheFixture.write(directory, issuerHash, false);
         RevocationChecker checker = checker(Handling.IGNORE, CacheFailure.FAIL_OPEN);
         assertThrows(CertificateException.class, () -> checker.check(malformed.certificate, issuer.certificate));
         assertEquals(1, checker.diagnostics().count(Finding.INPUT_FAILURE));

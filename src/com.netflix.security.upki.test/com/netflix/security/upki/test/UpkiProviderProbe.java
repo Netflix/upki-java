@@ -14,6 +14,7 @@
 
 package com.netflix.security.upki.test;
 
+import java.io.IOException;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,6 +98,9 @@ public final class UpkiProviderProbe {
             case "https-missing-ignore":
                 https("missing-ignore");
                 break;
+            case "https-missing-warn":
+                https("missing-warn");
+                break;
             case "https-missing-fail":
                 https("missing-fail");
                 break;
@@ -112,10 +116,29 @@ public final class UpkiProviderProbe {
             case "layering":
                 layering();
                 break;
+            case "transport-errors":
+                transportErrors();
+                break;
             default:
                 throw new AssertionError(args[0]);
         }
         System.out.println("PASS provider " + args[0] + " java=" + System.getProperty("java.version"));
+    }
+
+    private static void transportErrors() throws Exception {
+        try (ProviderTlsFixture fixture = new ProviderTlsFixture()) {
+            for (boolean expectedRejection : new boolean[] {false, true}) {
+                IOException unavailable = new IOException("fixture transport unavailable");
+                try {
+                    fixture.request(false, expectedRejection, url -> {
+                        throw unavailable;
+                    });
+                    throw new AssertionError("ordinary I/O failure mistaken for a handshake rejection");
+                } catch (IOException failure) {
+                    require(failure == unavailable, "transport failure was replaced");
+                }
+            }
+        }
     }
 
     private static void installation() throws Exception {
@@ -179,7 +202,7 @@ public final class UpkiProviderProbe {
             for (Service service : services) {
                 provider.put(service.getType() + "." + service.getAlgorithm(), service.getClassName());
             }
-            require(provider.getServices().size() == 4, "look-alike service fixture");
+            require(provider.getServices().size() == 10, "look-alike service fixture");
             expectInstallFailure(configuration);
             require(Arrays.equals(before, Security.getProviders()), "look-alike services were silently repaired");
         } finally {
@@ -218,8 +241,13 @@ public final class UpkiProviderProbe {
                 if (rejection != null) {
                     require(message(rejection, "UPKI"), "missing-index rejection changed");
                 }
-                require(provider.diagnostics().count(Finding.NO_DATA) == 1, "absence not diagnosed");
-                require(provider.diagnostics().cacheSeverity() == (missing == Handling.FAIL ? Severity.ERROR : Severity.NONE), "missing-index severity");
+                CertificateFixture malformed = new CertificateFixture(new byte[] {122}, true, true,
+                        new byte[] {0, 0}, fixture.issuer.keys, "CN=localhost");
+                fixture.request(malformed, fixture.issuer, false, missing == Handling.FAIL, null);
+                require(provider.diagnostics().count(Finding.NO_DATA) == 2, "absence not diagnosed");
+                require(provider.diagnostics().count(Finding.INPUT_FAILURE) == 0, "absent cache introduced SCT parsing failure");
+                require(provider.diagnostics().cacheSeverity() == (missing == Handling.FAIL
+                        ? Severity.ERROR : missing == Handling.WARN ? Severity.WARNING : Severity.NONE), "missing-index severity");
                 return;
             }
             if (mode.equals("closed")) {
