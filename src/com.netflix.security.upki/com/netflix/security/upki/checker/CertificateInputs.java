@@ -54,7 +54,14 @@ public final class CertificateInputs {
     public static RevocationInput read(ByteBuffer leafTbs, ByteBuffer issuerTbs, ByteBuffer extension) throws CertificateException {
         ByteBuffer leaf = tbs(Objects.requireNonNull(leafTbs, "leafTbs"));
         byte[] serial = bytes(serial(leaf));
+        return new RevocationInput(issuerSpkiHash(issuerTbs), serial, timestamps(extension));
+    }
 
+    static byte[] issuerSpkiHash(X509Certificate issuer) throws CertificateException {
+        return issuerSpkiHash(ByteBuffer.wrap(issuer.getTBSCertificate()));
+    }
+
+    private static byte[] issuerSpkiHash(ByteBuffer issuerTbs) throws CertificateException {
         ByteBuffer issuer = tbs(Objects.requireNonNull(issuerTbs, "issuerTbs"));
         serial(issuer);
         element(issuer, SEQUENCE); // signature AlgorithmIdentifier
@@ -73,7 +80,7 @@ public final class CertificateInputs {
             throw new IllegalStateException("Required SHA-256 implementation is unavailable", error);
         }
         digest.update(spki);
-        return new RevocationInput(digest.digest(), serial, timestamps(extension));
+        return digest.digest();
     }
 
     private static ByteBuffer tbs(ByteBuffer encoded) throws CertificateException {

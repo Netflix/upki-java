@@ -21,14 +21,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.Set;
 
 import com.netflix.security.upki.cache.CacheDiscovery;
 import com.netflix.security.upki.cache.CacheDiscovery.Selection;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -45,6 +50,35 @@ class CacheDiscoveryTest {
         Path system = cache("system");
         try (Selection selected = CacheDiscovery.open(Arrays.asList(missing, empty, system)).orElseThrow()) {
             assertEquals(system, selected.directory());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void skipsNonDirectoryPathComponents(boolean nested) throws Exception {
+        Path file = Files.write(directory.resolve("file"), new byte[0]);
+        Path candidate = nested ? file.resolve("child/cache") : file;
+        Path system = cache("system");
+        try (Selection selected = CacheDiscovery.open(Arrays.asList(candidate, system)).orElseThrow()) {
+            assertEquals(system, selected.directory());
+        }
+    }
+
+    @Test
+    void skipsPermissionDeniedBeforeAnIndexCanBeOpened() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(directory).supportsFileAttributeView("posix"));
+        Path user = cache("user");
+        Path index = user.resolve("index.bin");
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(index);
+        Path system = cache("system");
+        try {
+            Files.setPosixFilePermissions(index, Collections.emptySet());
+            Assumptions.assumeFalse(Files.isReadable(index), "Process bypasses file permissions");
+            try (Selection selected = CacheDiscovery.open(Arrays.asList(user, system)).orElseThrow()) {
+                assertEquals(system, selected.directory());
+            }
+        } finally {
+            Files.setPosixFilePermissions(index, permissions);
         }
     }
 
