@@ -33,7 +33,8 @@ public final class AuthenticatedPaths {
 
     private AuthenticatedPaths() {}
 
-    public static void verify(X509Certificate[] chain, ServerCertificateCheck check, Verification verification) throws CertificateException {
+    /** Returns enforced evidence, or null when forwarding an existing verification scope. */
+    public static Result verify(X509Certificate[] chain, ServerCertificateCheck check, Verification verification) throws CertificateException {
         Objects.requireNonNull(check, "check");
         Objects.requireNonNull(verification, "verification");
         X509Certificate leaf = chain == null || chain.length == 0
@@ -45,7 +46,7 @@ public final class AuthenticatedPaths {
                 && leaf != null
                 && leaf.equals(previous.leaf)) {
             previous.forward(verification);
-            return;
+            return null;
         }
         Scope scope = new Scope(leaf, check);
         CURRENT.set(scope);
@@ -65,6 +66,7 @@ public final class AuthenticatedPaths {
         }
         // Do not let policy execution add observations to this completed verification.
         check.check(leaf, result);
+        return result;
     }
 
     public static Operation begin() {

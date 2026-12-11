@@ -74,6 +74,13 @@ jobs:
           "$TEST_JAVA_HOME/bin/java" "-javaagent:$artifact" -version
           java "-javaagent:$artifact" -version
 
+      - name: Exercise assembled provider on Java 8 and the development JDK
+        env:
+          JAVA8_HOME: ${{ steps.java8.outputs.path }}
+        run: |
+          UPKI_TEST_JAVA_HOME="$JAVA8_HOME" bash .github/scripts/test-artifact.sh build/artifacts/com.netflix.security.upki.jar 8
+          UPKI_TEST_JAVA_HOME="$JAVA_HOME" bash .github/scripts/test-artifact.sh build/artifacts/com.netflix.security.upki.jar "$(< .java-version)"
+
       - name: Publish production module to Maven Central
         run: ja -p com.netflix.security.upki maven deploy-central --module-version "$BUILD_VERSION"
         env:
