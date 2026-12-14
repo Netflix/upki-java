@@ -93,6 +93,7 @@ public final class ProviderConfigurationProbe {
                             .get()
                             .equals(Paths.get(args[1]).toAbsolutePath()),
                     "cache property not captured");
+            require(provider.configuration().missingIndex() == Handling.FAIL, "explicit cache was not required by default");
             require(provider.diagnostics().assessments() == 0, "bootstrap checked certificates");
             require(provider.diagnostics().cacheState() == CacheState.NOT_CHECKED, "bootstrap probed cache");
             require(UpkiProvider.install() == provider, "installation did not reuse static/agent provider");
@@ -173,6 +174,8 @@ public final class ProviderConfigurationProbe {
                                  .cacheDirectory()
                                  .get();
             byte[] issuer = MessageDigest.getInstance("SHA-256").digest(fixture.issuer.spki);
+            fixture.request(false, true);
+            require(provider.diagnostics().lastFinding().get() == Finding.NO_DATA, "required missing cache did not reject");
             CacheFixture.write(cache, issuer, false);
             fixture.request(false, false);
             require(provider.diagnostics()

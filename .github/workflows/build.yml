@@ -73,6 +73,11 @@ jobs:
           fi
           "$TEST_JAVA_HOME/bin/java" "-javaagent:$artifact" -version
 
+      - name: Exercise assembled provider with real TLS clients
+        env:
+          UPKI_TEST_JAVA_HOME: ${{ steps.runtime.outputs.path }}
+        run: bash .github/scripts/test-artifact.sh build/artifacts/com.netflix.security.upki.jar "${{ matrix.java }}"
+
       - name: Upload production artifacts
         if: matrix.java == '25'
         uses: actions/upload-artifact@v4

@@ -22,12 +22,17 @@ module com.netflix.security.upki {
 
     exports com.netflix.security.upki;
     exports com.netflix.security.provider;
+    exports com.netflix.security.ssl to
+            com.netflix.security.upki.test;
     exports com.netflix.security.upki.provider to
             com.netflix.security.upki.test;
     exports com.netflix.security.upki.checker to
-            com.netflix.security.upki.test;
+            com.netflix.security.upki.test,
+            com.netflix.security.upki.bench;
     exports com.netflix.security.upki.clubcard to
-            com.netflix.security.upki.test;
+            com.netflix.security.upki.test,
+            com.netflix.security.upki.bench;
     exports com.netflix.security.upki.cache to
-            com.netflix.security.upki.test;
+            com.netflix.security.upki.test,
+            com.netflix.security.upki.bench;
 }

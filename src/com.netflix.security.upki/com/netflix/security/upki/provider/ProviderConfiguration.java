@@ -42,14 +42,15 @@ public final class ProviderConfiguration {
     public static UpkiConfiguration read(Function<String, String> properties) {
         Objects.requireNonNull(properties, "properties");
         UpkiConfiguration defaults = UpkiConfiguration.defaults();
+        String directory = properties.apply(PREFIX + "cacheDirectory");
         Builder builder = UpkiConfiguration.builder()
                 .enabled(enabled(properties.apply(PREFIX + "enabled"), defaults.enabled()))
-                .missingIndex(choice(properties, "missingIndex", Handling.class, defaults.missingIndex()))
+                .missingIndex(choice(properties, "missingIndex", Handling.class,
+                        directory == null ? defaults.missingIndex() : Handling.FAIL))
                 .cacheFailure(choice(properties, "cacheFailure", CacheFailure.class, defaults.cacheFailure()))
                 .missingScts(choice(properties, "missingScts", Handling.class, defaults.missingScts()))
                 .coverage(choice(properties, "coverage", Handling.class, defaults.coverage()))
                 .unsupportedVerification(choice(properties, "unsupportedVerification", Handling.class, defaults.unsupportedVerification()));
-        String directory = properties.apply(PREFIX + "cacheDirectory");
         if (directory == null) {
             builder.automaticDiscovery();
         } else {

@@ -72,13 +72,16 @@ class UpkiProviderTest {
         assertArrayEquals(before, Security.getProviders());
         assertSame(configuration, provider.configuration());
         assertEquals(UpkiProvider.NAME, provider.getName());
-        assertEquals(4, provider.getServices().size());
+        assertEquals(10, provider.getServices().size());
         for (String type : new String[] {"TrustManagerFactory", "CertPathValidator", "CertPathBuilder"}) {
             assertSame(provider, provider.getService(type, "PKIX").getProvider());
         }
         assertSame(provider, provider.getService("TrustManagerFactory", "UPKI")
                 .getProvider());
         assertNull(provider.getService("CertPathValidator", "UPKI"));
+        for (String protocol : new String[] {"Default", "TLS", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"}) {
+            assertSame(provider, javax.net.ssl.SSLContext.getInstance(protocol, provider).getProvider());
+        }
         assertEquals(0, provider.diagnostics().assessments());
         assertEquals(CacheState.NOT_CHECKED, provider.diagnostics().cacheState());
     }
@@ -140,7 +143,7 @@ class UpkiProviderTest {
             NotSerializableException rejection = assertThrows(NotSerializableException.class, () -> stream.writeObject(provider));
             assertTrue(rejection.getMessage().contains(UpkiProvider.class.getName()));
         }
-        assertEquals(4, provider.getServices().size());
+        assertEquals(10, provider.getServices().size());
     }
 
     @Test
@@ -195,8 +198,8 @@ class UpkiProviderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"install", "https", "https-closed", "https-missing-ignore", "https-missing-fail", "https-disabled",
-                "delegation", "late", "layering"})
+    @ValueSource(strings = {"install", "https", "https-closed", "https-missing-ignore", "https-missing-warn", "https-missing-fail", "https-disabled",
+                "delegation", "late", "layering", "transport-errors"})
     void actualProviderInAnIsolatedJvm(String scenario) throws Exception {
         String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         Path java = Paths.get(System.getProperty("java.home"), "bin", executable);
@@ -245,6 +248,15 @@ class UpkiProviderTest {
                 "com.netflix.security.upki.cache.RevocationIndex",
                 "com.netflix.security.upki.clubcard.Clubcard",
                 "com.netflix.security.upki.clubcard.ClubcardReader",
+                "com.netflix.security.ssl.SessionChecks",
+                "com.netflix.security.ssl.HandshakeCheck",
+                "com.netflix.security.ssl.DelegatingSSLContext",
+                "com.netflix.security.ssl.CheckedSSLEngine",
+                "com.netflix.security.ssl.CheckedSocketFactory",
+                "com.netflix.security.ssl.EngineAdapter",
+                "com.netflix.security.ssl.EngineDelegate",
+                "com.netflix.security.ssl.SocketAdapter",
+                "com.netflix.security.ssl.SocketDelegate",
                 "com.netflix.security.ssl.ServerTrustManager",
                 "com.netflix.security.ssl.DelegatingTrustManagerFactory",
                 "com.netflix.security.provider.certpath.DelegatingCertPathValidator",

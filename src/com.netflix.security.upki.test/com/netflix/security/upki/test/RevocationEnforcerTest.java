@@ -312,7 +312,7 @@ class RevocationEnforcerTest {
         char[] message = new char[10000];
         Arrays.fill(message, 'x');
         IOException failure = new IOException(new String(message));
-        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), path -> {
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
             throw failure;
         });
         RevocationEnforcer enforcer = new RevocationEnforcer(checker, policy(true, Handling.WARN, CacheFailure.FAIL_OPEN));
@@ -448,8 +448,47 @@ class RevocationEnforcerTest {
         assertEquals(CacheState.NOT_CHECKED, enforcer.snapshot().cacheState());
     }
 
+    @ParameterizedTest
+    @EnumSource(Handling.class)
+    void absentCacheUsesMissingDataPolicyBeforeParsingMalformedScts(Handling handling) throws Exception {
+        CertificateFixture malformed = new CertificateFixture(new byte[] {94}, true, true,
+                new byte[] {0, 0}, issuer.keys, "CN=localhost");
+        RevocationEnforcer enforcer = enforcer(new CheckPolicy(true, handling, CacheFailure.FAIL_CLOSED,
+                Handling.FAIL, Handling.FAIL, Handling.FAIL));
+        Decision decision = enforcer.assess(malformed.certificate, issuer.certificate);
+        assertEquals(Finding.NO_DATA, decision.finding());
+        assertEquals(handling != Handling.FAIL, decision.allowed());
+        AuthenticatedPaths.Verification validation = () -> validate(malformed, issuer.certificate);
+        if (handling == Handling.FAIL) {
+            Rejection failure = assertThrows(Rejection.class, () -> AuthenticatedPaths.verify(
+                    new X509Certificate[] {malformed.certificate}, enforcer, validation));
+            assertEquals(Finding.NO_DATA, failure.decision().finding());
+        } else {
+            AuthenticatedPaths.verify(new X509Certificate[] {malformed.certificate}, enforcer, validation);
+        }
+        assertEquals(2, enforcer.snapshot().count(Finding.NO_DATA));
+        assertEquals(0, enforcer.snapshot().count(Finding.INPUT_FAILURE));
+        assertEquals(CacheState.ABSENT, enforcer.snapshot().cacheState());
+    }
+
+    @ParameterizedTest
+    @EnumSource(CacheFailure.class)
+    void corruptCacheUsesItsOwnPolicyBeforeParsingMalformedScts(CacheFailure mode) throws Exception {
+        Files.write(directory.resolve("index.bin"), new byte[0]);
+        CertificateFixture malformed = new CertificateFixture(new byte[] {94}, true, true,
+                new byte[] {0, 0}, issuer.keys, "CN=localhost");
+        RevocationEnforcer enforcer = enforcer(policy(true, Handling.FAIL, mode));
+        Decision decision = enforcer.assess(malformed.certificate, issuer.certificate);
+        assertEquals(Finding.FAILED, decision.finding());
+        assertEquals(mode == CacheFailure.FAIL_OPEN, decision.allowed());
+        assertEquals(0, enforcer.snapshot().count(Finding.INPUT_FAILURE));
+        assertEquals(1, enforcer.snapshot().cacheFailures());
+        assertEquals(mode == CacheFailure.FAIL_OPEN ? 1 : 0, enforcer.snapshot().cacheFailOpen());
+    }
+
     @Test
     void malformedCertificateInputIsNotCoveredByCacheFailOpen() throws Exception {
+        good();
         CertificateFixture malformed = new CertificateFixture(new byte[] {94}, true, true,
                 new byte[] {0, 0}, issuer.keys, "CN=localhost");
         RevocationEnforcer enforcer = enforcer(policy(true, Handling.IGNORE, CacheFailure.FAIL_OPEN));
@@ -554,7 +593,7 @@ class RevocationEnforcerTest {
         CacheCheckerTest.publish(directory, new String[] {"bug"}, new int[] {0},
                 new int[][] {{0}});
         IllegalStateException bug = new IllegalStateException("unexpected checker failure");
-        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), path -> {
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
             throw bug;
         });
         RevocationEnforcer enforcer = new RevocationEnforcer(checker, policy(true, Handling.IGNORE, CacheFailure.FAIL_OPEN));

@@ -25,31 +25,40 @@ import java.util.Objects;
 
 import com.netflix.security.provider.certpath.DelegatingCertPathBuilder;
 import com.netflix.security.provider.certpath.DelegatingCertPathValidator;
+import com.netflix.security.ssl.DelegatingSSLContext;
 import com.netflix.security.ssl.DelegatingTrustManagerFactory;
+import com.netflix.security.upki.checker.ConfiguredChecks;
 import com.netflix.security.upki.checker.ServerCertificateCheck;
 
 /** Internal service construction, not a registered UPKI provider. */
 public final class DelegatingService extends Service {
     private final String delegateAlgorithm;
     private final ServerCertificateCheck serverCheck;
+    private final ConfiguredChecks contextChecks;
 
     public DelegatingService(Provider owner, String type, String algorithm,
             String delegateAlgorithm, List<String> aliases) {
-        this(owner, type, algorithm, delegateAlgorithm, aliases, null);
+        this(owner, type, algorithm, delegateAlgorithm, aliases, null, null);
     }
 
     private DelegatingService(Provider owner, String type, String algorithm,
-            String delegateAlgorithm, List<String> aliases, ServerCertificateCheck serverCheck) {
+            String delegateAlgorithm, List<String> aliases, ServerCertificateCheck serverCheck, ConfiguredChecks contextChecks) {
         super(owner, type, algorithm, implementation(type), aliases,
                 Collections.emptyMap());
         this.delegateAlgorithm = Objects.requireNonNull(delegateAlgorithm, "delegateAlgorithm");
         this.serverCheck = serverCheck;
+        this.contextChecks = contextChecks;
     }
 
     public static DelegatingService checkedTrustManagerFactory(Provider owner, String algorithm, String delegateAlgorithm,
             List<String> aliases, ServerCertificateCheck check) {
         return new DelegatingService(owner, "TrustManagerFactory", algorithm, delegateAlgorithm, aliases,
-                Objects.requireNonNull(check, "check"));
+                Objects.requireNonNull(check, "check"), null);
+    }
+
+    public static DelegatingService checkedSSLContext(Provider owner, String algorithm, List<String> aliases, ConfiguredChecks checks) {
+        return new DelegatingService(owner, "SSLContext", algorithm, algorithm, aliases, null,
+                Objects.requireNonNull(checks, "checks"));
     }
 
     @Override
@@ -59,6 +68,8 @@ public final class DelegatingService extends Service {
         }
         try {
             switch (getType()) {
+                case "SSLContext":
+                    return new DelegatingSSLContext(getProvider(), delegateAlgorithm, Objects.requireNonNull(contextChecks, "contextChecks"));
                 case "TrustManagerFactory":
                     return new DelegatingTrustManagerFactory(getProvider(), delegateAlgorithm, serverCheck);
                 case "CertPathValidator":
@@ -76,6 +87,8 @@ public final class DelegatingService extends Service {
 
     private static String implementation(String type) {
         switch (type) {
+            case "SSLContext":
+                return DelegatingSSLContext.class.getName();
             case "TrustManagerFactory":
                 return DelegatingTrustManagerFactory.class.getName();
             case "CertPathValidator":

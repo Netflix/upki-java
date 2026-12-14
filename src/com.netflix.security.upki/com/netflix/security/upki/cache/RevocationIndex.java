@@ -41,6 +41,7 @@ public final class RevocationIndex implements Closeable {
     private static final int HEADER_SIZE = 14;
     private static final int FILENAME_SIZE = 32;
     private static final int LOG_SIZE = 42;
+    private static final int LOGS_PER_BATCH = 8192 / LOG_SIZE;
     private static final int ENTRY_SIZE = 18;
     private static final byte[] MAGIC = "upkiidx1".getBytes(StandardCharsets.US_ASCII);
 
@@ -48,18 +49,24 @@ public final class RevocationIndex implements Closeable {
     private final String[] filenames;
     private final long logCount;
     private final long logsOffset;
+    private final ByteBuffer logTable;
 
     private RevocationIndex(FileChannel channel, String[] filenames, long logCount,
-                            long logsOffset) {
+                            long logsOffset, ByteBuffer logTable) {
         this.channel = channel;
         this.filenames = filenames;
         this.logCount = logCount;
         this.logsOffset = logsOffset;
+        this.logTable = logTable;
     }
 
     /** Opens and validates the metadata of the index in the given cache directory. */
     public static RevocationIndex open(Path directory) throws IOException {
-        FileChannel channel = FileChannel.open(directory.resolve("index.bin"), StandardOpenOption.READ);
+        return read(FileChannel.open(directory.resolve("index.bin"), StandardOpenOption.READ));
+    }
+
+    /** Takes ownership of the channel, including on metadata validation failure. */
+    static RevocationIndex read(FileChannel channel) throws IOException {
         boolean initialized = false;
         try {
             ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
@@ -85,8 +92,8 @@ public final class RevocationIndex implements Closeable {
             for (int i = 0; i < filenameCount; i++) {
                 filenames[i] = filename(names, i * FILENAME_SIZE);
             }
-            validateLogs(channel, logsOffset, logCount, tablesEnd, fileSize);
-            RevocationIndex index = new RevocationIndex(channel, filenames, logCount, logsOffset);
+            ByteBuffer logTable = validateLogs(channel, logsOffset, logCount, tablesEnd, fileSize);
+            RevocationIndex index = new RevocationIndex(channel, filenames, logCount, logsOffset, logTable);
             initialized = true;
             return index;
         } finally {
@@ -111,19 +118,24 @@ public final class RevocationIndex implements Closeable {
             throw new ClosedChannelException();
         }
 
-        ByteBuffer log = ByteBuffer.allocate(LOG_SIZE);
+        ByteBuffer log = logTable == null ? ByteBuffer.allocate(LOG_SIZE) : logTable;
         long low = 0;
         long high = logCount;
         while (low < high) {
             long mid = low + (high - low) / 2;
-            read(channel, log, logsOffset + mid * LOG_SIZE);
-            int order = compare(log, logId);
+            int offset = 0;
+            if (logTable == null) {
+                read(channel, log, logsOffset + mid * LOG_SIZE);
+            } else {
+                offset = (int) mid * LOG_SIZE;
+            }
+            int order = compare(log, offset, logId);
             if (order < 0) {
                 low = mid + 1;
             } else if (order > 0) {
                 high = mid;
             } else {
-                return entries(log.getLong(32), Short.toUnsignedInt(log.getShort(40)), timestamp);
+                return entries(log.getLong(offset + 32), Short.toUnsignedInt(log.getShort(offset + 40)), timestamp);
             }
         }
         return new ArrayList<String>();
@@ -184,20 +196,25 @@ public final class RevocationIndex implements Closeable {
                 || ch == '_';
     }
 
-    private static void validateLogs(FileChannel channel, long offset, long count,
+    private static ByteBuffer validateLogs(FileChannel channel, long offset, long count,
             long tablesEnd, long fileSize)
             throws IOException {
-        ByteBuffer log = ByteBuffer.allocate(LOG_SIZE);
+        ByteBuffer log = ByteBuffer.allocate((int) Math.min(count, LOGS_PER_BATCH) * LOG_SIZE);
         byte[] previous = null;
         TreeMap<Long, Long> sections = new TreeMap<Long, Long>();
         for (long i = 0; i < count; i++) {
-            read(channel, log, offset + i * LOG_SIZE);
-            if (previous != null && compare(log, previous) <= 0) {
+            int record = (int) (i % LOGS_PER_BATCH) * LOG_SIZE;
+            if (record == 0) {
+                int length = (int) Math.min(count - i, LOGS_PER_BATCH) * LOG_SIZE;
+                read(channel, log, offset + i * LOG_SIZE, length);
+            }
+            if (previous != null && compare(log, record, previous) <= 0) {
                 throw invalid("log identifiers are not strictly sorted");
             }
             if (previous == null) {
                 previous = new byte[32];
             }
+            log.position(record);
             log.get(previous);
             long start = log.getLong();
             int entries = Short.toUnsignedInt(log.getShort());
@@ -217,11 +234,13 @@ public final class RevocationIndex implements Closeable {
             }
             sections.put(start, end);
         }
+        // Reuse a small, validated table only for this open index generation, never across assessments.
+        return count <= LOGS_PER_BATCH ? log.asReadOnlyBuffer() : null;
     }
 
-    private static int compare(ByteBuffer log, byte[] id) {
+    private static int compare(ByteBuffer log, int offset, byte[] id) {
         for (int i = 0; i < 32; i++) {
-            int order = Integer.compare(Byte.toUnsignedInt(log.get(i)), Byte.toUnsignedInt(id[i]));
+            int order = Integer.compare(Byte.toUnsignedInt(log.get(offset + i)), Byte.toUnsignedInt(id[i]));
             if (order != 0) {
                 return order;
             }
@@ -230,7 +249,12 @@ public final class RevocationIndex implements Closeable {
     }
 
     private static void read(FileChannel channel, ByteBuffer buffer, long offset) throws IOException {
+        read(channel, buffer, offset, buffer.capacity());
+    }
+
+    private static void read(FileChannel channel, ByteBuffer buffer, long offset, int length) throws IOException {
         buffer.clear();
+        buffer.limit(length);
         while (buffer.hasRemaining()) {
             int count = channel.read(buffer, offset + buffer.position());
             if (count < 0) {

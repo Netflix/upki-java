@@ -66,7 +66,13 @@ public final class UpkiProvider extends Provider {
             DelegatingService.checkedTrustManagerFactory(this, "PKIX", "PKIX", Collections.emptyList(), checks),
             DelegatingService.checkedTrustManagerFactory(this, "UPKI", "PKIX", Collections.emptyList(), checks),
             new DelegatingService(this, "CertPathValidator", "PKIX", "PKIX", Collections.emptyList()),
-            new DelegatingService(this, "CertPathBuilder", "PKIX", "PKIX", Collections.emptyList())
+            new DelegatingService(this, "CertPathBuilder", "PKIX", "PKIX", Collections.emptyList()),
+            DelegatingService.checkedSSLContext(this, "Default", Collections.emptyList(), checks),
+            DelegatingService.checkedSSLContext(this, "TLS", Collections.singletonList("SSL"), checks),
+            DelegatingService.checkedSSLContext(this, "TLSv1", Collections.emptyList(), checks),
+            DelegatingService.checkedSSLContext(this, "TLSv1.1", Collections.emptyList(), checks),
+            DelegatingService.checkedSSLContext(this, "TLSv1.2", Collections.emptyList(), checks),
+            DelegatingService.checkedSSLContext(this, "TLSv1.3", Collections.emptyList(), checks)
         };
         for (Service service : configuredServices) {
             putService(service);

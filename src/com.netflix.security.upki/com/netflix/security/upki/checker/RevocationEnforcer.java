@@ -44,7 +44,10 @@ public final class RevocationEnforcer implements ServerCertificateCheck {
         if (!policy.enabled()) {
             return record(new Decision(Finding.DISABLED, true, Severity.NONE, null));
         }
-        CacheChecker.Result result = checker.check(input);
+        return decision(checker.check(input));
+    }
+
+    private Decision decision(CacheChecker.Result result) {
         switch (result.outcome()) {
             case REVOKED:
                 return record(new Decision(Finding.REVOKED, false, Severity.ERROR, result));
@@ -71,16 +74,28 @@ public final class RevocationEnforcer implements ServerCertificateCheck {
         if (!policy.enabled()) {
             return record(new Decision(Finding.DISABLED, true, Severity.NONE, null));
         }
-        return assess(inputs(leaf, authenticatedIssuer));
+        return decision(checker.checkWhenAvailable(() -> inputs(leaf, authenticatedIssuer)));
     }
 
     private RevocationInput inputs(X509Certificate leaf, X509Certificate issuer) throws CertificateException {
         try {
             return CertificateInputs.read(leaf, issuer);
         } catch (CertificateException failure) {
-            diagnostics.record(new Decision(Finding.INPUT_FAILURE, false, Severity.ERROR, null), failure);
-            throw failure;
+            throw inputFailure(failure);
         }
+    }
+
+    private byte[] issuerHash(X509Certificate issuer) throws CertificateException {
+        try {
+            return CertificateInputs.issuerSpkiHash(issuer);
+        } catch (CertificateException failure) {
+            throw inputFailure(failure);
+        }
+    }
+
+    private CertificateException inputFailure(CertificateException failure) {
+        diagnostics.record(new Decision(Finding.INPUT_FAILURE, false, Severity.ERROR, null), failure);
+        return failure;
     }
 
     @Override
@@ -106,17 +121,18 @@ public final class RevocationEnforcer implements ServerCertificateCheck {
                 return;
             }
         }
-        RevocationInput input = null;
-        for (Path path : evidence.paths()) {
-            RevocationInput candidate = inputs(leaf, path.issuer());
-            if (input != null && !Arrays.equals(input.issuerSpkiHash(), candidate.issuerSpkiHash())) {
-                // Observed successes need not identify one decisive path in an opaque verifier.
-                unsupported(Finding.ISSUER_AMBIGUOUS);
-                return;
+        X509Certificate issuer = evidence.paths().get(0).issuer();
+        if (evidence.paths().size() > 1) {
+            byte[] hash = issuerHash(issuer);
+            for (int i = 1; i < evidence.paths().size(); i++) {
+                if (!Arrays.equals(hash, issuerHash(evidence.paths().get(i).issuer()))) {
+                    // Observed successes need not identify one decisive path in an opaque verifier.
+                    unsupported(Finding.ISSUER_AMBIGUOUS);
+                    return;
+                }
             }
-            input = candidate;
         }
-        enforce(assess(input));
+        enforce(assess(leaf, issuer));
     }
 
     public Snapshot snapshot() {

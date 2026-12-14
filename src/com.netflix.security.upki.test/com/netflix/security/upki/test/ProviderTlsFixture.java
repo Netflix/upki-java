@@ -82,6 +82,37 @@ final class ProviderTlsFixture implements AutoCloseable {
     SSLHandshakeException request(CertificateFixture serverLeaf, CertificateFixture serverIssuer, boolean wrongHost,
             boolean expectedFailure, SSLSocketFactory clientFactory)
             throws Exception {
+        return exchange(serverLeaf, serverIssuer, wrongHost, expectedFailure, url -> {
+            HttpsURLConnection client = (HttpsURLConnection) url.openConnection();
+            client.setConnectTimeout(10000);
+            client.setReadTimeout(10000);
+            if (clientFactory != null) {
+                client.setSSLSocketFactory(clientFactory);
+            }
+            try {
+                int status = client.getResponseCode();
+                UpkiProviderProbe.require(status == 200, "HTTP response status: " + status);
+                try (InputStream body = client.getInputStream()) {
+                    UpkiProviderProbe.require(body.read() == 'O' && body.read() == 'K' && body.read() == -1,
+                            "HTTP response body");
+                }
+            } finally {
+                client.disconnect();
+            }
+        });
+    }
+
+    SSLHandshakeException request(boolean wrongHost, boolean expectedFailure, Request client) throws Exception {
+        return exchange(leaf, issuer, wrongHost, expectedFailure, client);
+    }
+
+    SSLHandshakeException request(CertificateFixture serverLeaf, CertificateFixture serverIssuer,
+            boolean expectedFailure, Request client) throws Exception {
+        return exchange(serverLeaf, serverIssuer, false, expectedFailure, client);
+    }
+
+    private SSLHandshakeException exchange(CertificateFixture serverLeaf, CertificateFixture serverIssuer, boolean wrongHost,
+            boolean expectedFailure, Request client) throws Exception {
         KeyStore identity = KeyStore.getInstance("JKS");
         identity.load(null, null);
         identity.setKeyEntry("server", serverLeaf.keys.getPrivate(), "changeit".toCharArray(),
@@ -121,38 +152,42 @@ final class ProviderTlsFixture implements AutoCloseable {
                     }
                 }
             });
-            HttpsURLConnection client = (HttpsURLConnection) new URL("https://"
+            URL url = new URL("https://"
                     + (wrongHost ? "127.0.0.1" : "localhost")
                     + ":"
                     + server.getLocalPort()
-                    + "/")
-                    .openConnection();
-            client.setConnectTimeout(10000);
-            client.setReadTimeout(10000);
-            if (clientFactory != null) {
-                client.setSSLSocketFactory(clientFactory);
-            }
+                    + "/");
             SSLHandshakeException rejected = null;
             try {
-                int status = client.getResponseCode();
-                UpkiProviderProbe.require(!expectedFailure && status == 200, "HTTPS rejection was lost: " + status);
-                try (InputStream body = client.getInputStream()) {
-                    UpkiProviderProbe.require(body.read() == 'O' && body.read() == 'K' && body.read() == -1,
-                            "HTTP response body");
-                }
-            } catch (SSLHandshakeException failure) {
-                if (!expectedFailure) {
+                client.send(url);
+                UpkiProviderProbe.require(!expectedFailure, "HTTPS rejection was lost");
+            } catch (IOException failure) {
+                SSLHandshakeException handshake = handshakeFailure(failure);
+                if (!expectedFailure || handshake == null) {
                     throw failure;
                 }
-                rejected = failure;
-            } finally {
-                client.disconnect();
+                rejected = handshake;
             }
             serving.get(15, TimeUnit.SECONDS);
             return rejected;
         } finally {
             worker.shutdownNow();
         }
+    }
+
+    private static SSLHandshakeException handshakeFailure(IOException failure) {
+        // Java 11's HTTP client can wrap a handshake rejection in an ordinary IOException.
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SSLHandshakeException) {
+                return (SSLHandshakeException) cause;
+            }
+        }
+        return null;
+    }
+
+    @FunctionalInterface
+    interface Request {
+        void send(URL url) throws Exception;
     }
 
     @Override

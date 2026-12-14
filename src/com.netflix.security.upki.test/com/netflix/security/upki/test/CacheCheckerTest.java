@@ -21,10 +21,20 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
@@ -34,13 +44,18 @@ import com.netflix.security.upki.checker.CacheChecker.Outcome;
 import com.netflix.security.upki.checker.CacheChecker.Result;
 import com.netflix.security.upki.checker.RevocationInput;
 import com.netflix.security.upki.checker.RevocationInput.Timestamp;
+import com.netflix.security.upki.clubcard.Clubcard.Status;
 import com.netflix.security.upki.clubcard.ClubcardReader;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -55,6 +70,63 @@ class CacheCheckerTest {
         assertEquals(Outcome.NO_SCTS, result.outcome());
         assertTrue(result.failures().isEmpty());
         assertFalse(result.directory().isPresent());
+    }
+
+    @Test
+    void deferredInputsAreNotReadWhenNoIndexCanBeSelected() throws Exception {
+        AtomicInteger inputs = new AtomicInteger();
+        CacheChecker.InputSource<IOException> source = () -> {
+            inputs.incrementAndGet();
+            throw new IOException("certificate inputs should not be read");
+        };
+        assertEquals(Outcome.NO_DATA, checker().checkWhenAvailable(source).outcome());
+        Files.write(directory.resolve("index.bin"), new byte[0]);
+        assertEquals(Outcome.FAILED, checker().checkWhenAvailable(source).outcome());
+        assertEquals(0, inputs.get());
+    }
+
+    @Test
+    void deferredInputsUseTheOpenedIndexGeneration() throws Exception {
+        Files.write(directory.resolve("good"), card(0, 0, false));
+        Files.write(directory.resolve("revoked"), card(0, 0, true));
+        publish(directory, new String[] {"good"}, new int[] {0}, new int[][] {{0}});
+        Result result = checker().checkWhenAvailable(() -> {
+            publish(directory, new String[] {"revoked"}, new int[] {0}, new int[][] {{0}});
+            return input(timestamp(0));
+        });
+        assertEquals(Outcome.NOT_REVOKED, result.outcome());
+        assertEquals(Outcome.REVOKED, checker().check(input(timestamp(0))).outcome());
+    }
+
+    @Test
+    void deferredInputsAreBuiltOnceAcrossIndexRestarts() throws Exception {
+        publish(directory, new String[] {"filter"}, new int[] {0}, new int[][] {{0}});
+        AtomicInteger inputs = new AtomicInteger();
+        AtomicInteger reads = new AtomicInteger();
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
+            if (reads.incrementAndGet() < 3) {
+                throw new NoSuchFileException(path.toString());
+            }
+            Files.write(path, card(0, 0, false));
+            return ClubcardReader.open(path, key);
+        });
+        Result result = checker.checkWhenAvailable(() -> {
+            inputs.incrementAndGet();
+            return input(timestamp(0));
+        });
+        assertEquals(Outcome.NOT_REVOKED, result.outcome());
+        assertEquals(2, result.restarts());
+        assertEquals(1, inputs.get());
+        assertEquals(3, reads.get());
+    }
+
+    @Test
+    void deferredInputFailuresAreNotMistakenForCacheIoFailures() throws Exception {
+        publish(directory, new String[0], new int[0], new int[0][]);
+        IOException expected = new IOException("input failure");
+        assertSame(expected, assertThrows(IOException.class, () -> checker().checkWhenAvailable(() -> {
+            throw expected;
+        })));
     }
 
     @Test
@@ -91,9 +163,9 @@ class CacheCheckerTest {
         Files.write(directory.resolve("revoked"), card(0, 1, true));
         Map<Path, Integer> reads = new HashMap<>();
         CacheChecker checker = new CacheChecker(Collections.singletonList(directory),
-                path -> {
+                (path, key) -> {
                     reads.merge(path, 1, Integer::sum);
-                    return ClubcardReader.read(path);
+                    return ClubcardReader.open(path, key);
                 });
         Result result = checker.check(input(timestamp(0), timestamp(1)));
         assertEquals(Outcome.REVOKED, result.outcome());
@@ -199,7 +271,7 @@ class CacheCheckerTest {
         Files.write(directory.resolve("new"), card(1, 0, false));
         AtomicInteger reads = new AtomicInteger();
         CacheChecker checker = new CacheChecker(Collections.singletonList(directory),
-                path -> {
+                (path, key) -> {
                     reads.incrementAndGet();
                     if (path.getFileName()
                             .toString()
@@ -208,7 +280,7 @@ class CacheCheckerTest {
                                 new int[][] {{0}});
                         throw new NoSuchFileException(path.toString());
                     }
-                    return ClubcardReader.read(path);
+                    return ClubcardReader.open(path, key);
                 });
         Result result = checker.check(input(timestamp(0)));
         assertEquals(Outcome.NOT_ENROLLED, result.outcome());
@@ -228,9 +300,9 @@ class CacheCheckerTest {
         Files.write(system.resolve("good"), card(0, 0, false));
         AtomicInteger reads = new AtomicInteger();
         CacheChecker checker = new CacheChecker(Arrays.asList(directory, system),
-                path -> {
+                (path, key) -> {
                     reads.incrementAndGet();
-                    return ClubcardReader.read(path);
+                    return ClubcardReader.open(path, key);
                 });
         Result result = checker.check(input(timestamp(0)));
         assertEquals(Outcome.FAILED, result.outcome());
@@ -252,7 +324,7 @@ class CacheCheckerTest {
                 new int[][] {{0}});
         Files.write(system.resolve("good"), card(0, 0, false));
         CacheChecker checker = new CacheChecker(Arrays.asList(directory, system),
-                path -> {
+                (path, key) -> {
                     Files.delete(directory.resolve("index.bin"));
                     throw new NoSuchFileException(path.toString());
                 });
@@ -263,12 +335,40 @@ class CacheCheckerTest {
     }
 
     @Test
+    void accessDeniedAfterSelectionIsAFailureNotRediscovery() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(directory).supportsFileAttributeView("posix"));
+        publish(directory, new String[] {"missing"}, new int[] {0}, new int[][] {{0}});
+        Path index = directory.resolve("index.bin");
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(index);
+        Path system = Files.createDirectory(directory.resolve("system"));
+        publish(system, new String[] {"good"}, new int[] {0}, new int[][] {{0}});
+        Files.write(system.resolve("good"), card(0, 0, false));
+        try {
+            Files.setPosixFilePermissions(index, Collections.emptySet());
+            Assumptions.assumeFalse(Files.isReadable(index), "Process bypasses file permissions");
+            Files.setPosixFilePermissions(index, permissions);
+            CacheChecker checker = new CacheChecker(Arrays.asList(directory, system), (path, key) -> {
+                Files.setPosixFilePermissions(index, Collections.emptySet());
+                throw new NoSuchFileException(path.toString());
+            });
+            Result result = checker.check(input(timestamp(0)));
+            assertEquals(Outcome.FAILED, result.outcome());
+            assertEquals(directory, result.directory().orElseThrow());
+            assertEquals(1, result.restarts());
+            assertEquals(Operation.INDEX_OPEN, result.failures().get(0).operation());
+            assertInstanceOf(AccessDeniedException.class, result.failures().get(0).cause());
+        } finally {
+            Files.setPosixFilePermissions(index, permissions);
+        }
+    }
+
+    @Test
     void otherFilterErrorsDoNotTriggerRestarts() throws Exception {
         publish(directory, new String[] {"denied"}, new int[] {0},
                 new int[][] {{0}});
         AtomicInteger reads = new AtomicInteger();
         CacheChecker checker = new CacheChecker(Collections.singletonList(directory),
-                path -> {
+                (path, key) -> {
                     reads.incrementAndGet();
                     throw new AccessDeniedException(path.toString());
                 });
@@ -291,11 +391,62 @@ class CacheCheckerTest {
                       .operation());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void filterCloseFailureRetainsAlreadyObservedEvidence(boolean revoked) throws Exception {
+        publish(directory, new String[] {"filter"}, new int[] {0}, new int[][] {{0}});
+        IOException failure = new IOException("fixture close failure");
+        AtomicInteger closes = new AtomicInteger();
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> new ClubcardReader.Query() {
+            public Status check(byte[] logId, long timestamp) {
+                return revoked ? Status.REVOKED : Status.NOT_REVOKED;
+            }
+
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                throw failure;
+            }
+        });
+        Result result = checker.check(input(timestamp(0)));
+        assertEquals(revoked ? Outcome.REVOKED : Outcome.FAILED, result.outcome());
+        assertEquals(!revoked, result.observedNotRevoked());
+        assertEquals(1, closes.get());
+        assertEquals(1, result.failures().size());
+        assertSame(failure, result.failures().get(0).cause());
+        assertEquals(Operation.FILTER_LOAD, result.failures().get(0).operation());
+    }
+
+    @Test
+    void queryFailureClosesItsFilterAndDoesNotHideOtherRevocations() throws Exception {
+        publish(directory, new String[] {"failed", "revoked"}, new int[] {0}, new int[][] {{0, 1}});
+        Files.write(directory.resolve("revoked"), card(0, 0, true));
+        IOException failure = new IOException("fixture query failure");
+        AtomicInteger closes = new AtomicInteger();
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
+            if (path.getFileName().toString().equals("revoked")) {
+                return ClubcardReader.open(path, key);
+            }
+            return new ClubcardReader.Query() {
+                public Status check(byte[] logId, long timestamp) throws IOException {
+                    throw failure;
+                }
+
+                public void close() {
+                    closes.incrementAndGet();
+                }
+            };
+        });
+        Result result = checker.check(input(timestamp(0)));
+        assertEquals(Outcome.REVOKED, result.outcome());
+        assertEquals(1, closes.get());
+        assertSame(failure, result.failures().get(0).cause());
+    }
+
     @Test
     void unexpectedFailuresAreNotConvertedToCacheErrors() throws Exception {
         publish(directory, new String[] {"bug"}, new int[] {0},
                 new int[][] {{0}});
-        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), path -> {
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
             throw new IllegalStateException("test implementation failure");
         });
         assertThrows(IllegalStateException.class, () -> checker.check(input(timestamp(0))));
@@ -317,6 +468,50 @@ class CacheCheckerTest {
         assertEquals(Outcome.REVOKED, checker.check(input(timestamp(0))).outcome());
     }
 
+    @ParameterizedTest(name = "delete obsolete filter: {0}")
+    @ValueSource(booleans = {false, true})
+    void concurrentChecksUseOneIndexGenerationAndRecoverWhenItsFilterIsRemoved(boolean removeObsolete) throws Exception {
+        Files.write(directory.resolve("old"), card(0, 0, false));
+        publish(directory, new String[] {"old"}, new int[] {0}, new int[][] {{0}});
+        int workers = 8;
+        CountDownLatch readingOld = new CountDownLatch(workers);
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        CacheChecker checker = new CacheChecker(Collections.singletonList(directory), (path, key) -> {
+            if (path.getFileName().toString().equals("old")) {
+                readingOld.countDown();
+                resume.join();
+            }
+            return ClubcardReader.open(path, key);
+        });
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        List<Future<Result>> pending = new ArrayList<>();
+        try {
+            for (int i = 0; i < workers; i++) {
+                pending.add(pool.submit(() -> checker.check(input(timestamp(0)))));
+            }
+            assertTrue(readingOld.await(10, TimeUnit.SECONDS), "checks did not reach the old filter");
+            Files.write(directory.resolve("new"), card(0, 0, true));
+            publish(directory, new String[] {"new"}, new int[] {0}, new int[][] {{0}});
+            if (removeObsolete) {
+                Files.delete(directory.resolve("old"));
+            }
+            // A fresh check must see the new revocation while old-generation reads are still blocked.
+            assertEquals(Outcome.REVOKED, checker.check(input(timestamp(0))).outcome());
+            resume.complete(null);
+            for (Future<Result> future : pending) {
+                Result result = future.get(10, TimeUnit.SECONDS);
+                assertEquals(removeObsolete ? Outcome.REVOKED : Outcome.NOT_REVOKED, result.outcome());
+                assertEquals(removeObsolete ? 1 : 0, result.restarts());
+                assertTrue(result.failures().isEmpty());
+                assertFalse(result.retryExhausted());
+            }
+        } finally {
+            resume.complete(null);
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS), "cache checks did not terminate");
+        }
+    }
+
     @Test
     void missingFilterDoesNotTriggerRestartAfterAnotherFilterConfirmsRevocation() throws Exception {
         publish(directory, new String[] {"gone", "revoked"}, new int[] {0},
@@ -336,7 +531,7 @@ class CacheCheckerTest {
         publish(directory, new String[] {"gone"}, new int[] {0},
                 new int[][] {{0}});
         CacheChecker checker = new CacheChecker(Collections.singletonList(directory),
-                path -> {
+                (path, key) -> {
                     Files.write(directory.resolve("index.bin"), new byte[0]);
                     throw new NoSuchFileException(path.toString());
                 });

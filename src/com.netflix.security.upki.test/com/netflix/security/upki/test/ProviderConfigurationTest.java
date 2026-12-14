@@ -48,6 +48,31 @@ class ProviderConfigurationTest {
     }
 
     @Test
+    void explicitDirectoryDefaultsToRequiredWithoutChangingCacheFailurePolicy() {
+        UpkiConfiguration result = ProviderConfiguration.read(key ->
+                key.equals(PREFIX + "cacheDirectory") ? "required-cache" : null);
+        assertEquals(Handling.FAIL, result.missingIndex());
+        assertEquals(CacheFailure.FAIL_OPEN, result.cacheFailure());
+        assertEquals(Paths.get("required-cache").toAbsolutePath(), result.cacheDirectory().orElseThrow());
+        assertEquals(Handling.WARN, ProviderConfiguration.read(key -> null).missingIndex());
+    }
+
+    @Test
+    void explicitDirectoryPreservesEveryExplicitPolicyOverride() {
+        for (Handling missing : Handling.values()) {
+            for (CacheFailure failures : CacheFailure.values()) {
+                Map<String, String> properties = new HashMap<>();
+                properties.put(PREFIX + "cacheDirectory", "required-cache");
+                properties.put(PREFIX + "missingIndex", missing.name());
+                properties.put(PREFIX + "cacheFailure", failures.name());
+                UpkiConfiguration result = ProviderConfiguration.read(properties::get);
+                assertEquals(missing, result.missingIndex());
+                assertEquals(failures, result.cacheFailure());
+            }
+        }
+    }
+
+    @Test
     void readsEachSettingOnceAndCapturesAllChoicesWithoutNormalizingPaths() {
         Map<String, String> properties = new HashMap<>();
         properties.put(PREFIX + "enabled", " FALSE ");

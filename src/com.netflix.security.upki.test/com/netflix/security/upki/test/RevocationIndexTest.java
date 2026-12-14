@@ -21,13 +21,17 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.stream.IntStream;
 
 import com.netflix.security.upki.cache.RevocationIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -217,6 +221,68 @@ class RevocationIndexTest {
         RevocationIndex index = RevocationIndex.open(directory);
         index.close();
         assertThrows(IOException.class, () -> index.lookup(id(1), 0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 194, 195, 196, 256})
+    void logTableBoundariesPreserveLookupAndConcurrentUse(int count) throws Exception {
+        Log[] logs = new Log[count];
+        for (int i = 0; i < count; i++) {
+            logs[i] = log(i, entry(0, i, i + 1));
+        }
+        write(index(new String[] {"a"}, logs));
+        try (RevocationIndex index = RevocationIndex.open(directory)) {
+            IntStream.range(0, count * 4).parallel().forEach(n -> {
+                int i = n % count;
+                try {
+                    assertEquals(Collections.singletonList("a"), index.lookup(id(i), i));
+                    assertEquals(Collections.emptyList(), index.lookup(id(i), i + 2));
+                } catch (IOException failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+            byte[] absent = id(0);
+            absent[31] = 1;
+            assertEquals(Collections.emptyList(), index.lookup(absent, 0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {195, 196})
+    void openedGenerationSurvivesReplacementButNotClose(int count) throws Exception {
+        Log[] logs = new Log[count];
+        for (int i = 0; i < count; i++) {
+            logs[i] = log(i, entry(0, 0, 1));
+        }
+        write(index(new String[] {"a"}, logs));
+        RevocationIndex original = RevocationIndex.open(directory);
+        try (RevocationIndex index = original) {
+            Path replacement = directory.resolve("next.bin");
+            Files.write(replacement, index(new String[] {"b"}, logs));
+            Files.move(replacement, directory.resolve("index.bin"), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+            assertEquals(Collections.singletonList("a"), index.lookup(id(0), 0));
+            assertEquals(Collections.singletonList("a"), index.lookup(id(count - 1), 0));
+            try (RevocationIndex current = RevocationIndex.open(directory)) {
+                assertEquals(Collections.singletonList("b"), current.lookup(id(count - 1), 0));
+            }
+        }
+        assertThrows(IOException.class, () -> original.lookup(id(count - 1), 0));
+    }
+
+    @Test
+    void validationSpansLogTableBufferBoundaries() throws Exception {
+        Log[] logs = new Log[196];
+        for (int i = 0; i < logs.length; i++) {
+            logs[i] = log(i, entry(0, 0, 1));
+        }
+        byte[] overlap = index(new String[] {"a"}, logs);
+        ByteBuffer.wrap(overlap).putLong(14 + 32 + 195 * 42 + 32, 14 + 32 + 196 * 42);
+        assertInvalid(overlap);
+        logs[195] = log(194, entry(0, 0, 1));
+        assertInvalid(index(new String[] {"a"}, logs));
+        logs[195] = log(0, entry(0, 0, 1));
+        assertInvalid(index(new String[] {"a"}, logs));
     }
 
     private void assertInvalid(byte[] bytes) throws IOException {
